@@ -39,9 +39,9 @@ def _like(pattern, value, fold=False):
 
 
 def _action_match(pattern, action):
-    if pattern.endswith("*"):
-        return action.lower().startswith(pattern[:-1].lower())
-    return pattern.lower() == action.lower()
+    # Action names are case-insensitive and '*' may occur anywhere and match
+    # any run of characters, including '/' (the regex '.' class covers '/').
+    return _like(pattern, action, fold=True)
 
 
 def _normalize_scope(text):
@@ -54,22 +54,41 @@ def _normalize_scope(text):
 
 
 def _covers(scope, target):
-    left = scope
+    # Case-insensitive hierarchical containment after dropping trailing
+    # slashes: equal scopes, or the request sits one or more segments below
+    # the assignment scope (the next character must be '/'). A shared prefix
+    # with a different following segment does not cover.
+    left = scope.lower().rstrip("/")
     right = target.lower()
-    return right.startswith(left)
+    if left == "":  # root scope "/" covers every absolute scope
+        return right.startswith("/")
+    return right == left or right.startswith(left + "/")
 
 
 def _principal_hit(patterns, principal):
     for pattern in patterns:
-        if pattern == principal:
+        # A bare '*' (and wildcard patterns generally) match any subject;
+        # otherwise the subject is compared exactly, case-sensitively.
+        if pattern == "*" or _like(pattern, principal, fold=False):
             return True
     return False
 
 
 def _role_permits(role, request):
-    patterns = role["actions"]
-    excluded = role["not_actions"]
-    return any(_action_match(pattern, request["action"]) for pattern in patterns)
+    action = request["action"]
+    if request["is_data_action"]:
+        includes = role["data_actions"]
+        excludes = role["not_data_actions"]
+    else:
+        includes = role["actions"]
+        excludes = role["not_actions"]
+    # The formal and data tables are judged independently; a hit in the
+    # matching exclusion table voids the role's grant for this request.
+    if not any(_action_match(pattern, action) for pattern in includes):
+        return False
+    if any(_action_match(pattern, action) for pattern in excludes):
+        return False
+    return True
 
 
 def profile():
@@ -97,6 +116,8 @@ def parse_definitions(definitions):
             raise ValueError(ERROR)
         ident = _text(item["id"], 32)
         if not re.fullmatch(r"[a-z][a-z0-9-]{1,31}", ident):
+            raise ValueError(ERROR)
+        if ident in table:
             raise ValueError(ERROR)
         _text(item["name"], 64)
         table[ident] = {
@@ -233,6 +254,10 @@ def apply_denies(state):
     request = state["request"]
     denied = []
     for item in state["scoped_denies"]:
+        # An explicit exclusion of the requesting principal neutralizes the
+        # whole deny assignment, regardless of its action/scope match.
+        if _principal_hit(item["exclude_principals"], request["principal"]):
+            continue
         if not _principal_hit(item["principals"], request["principal"]):
             continue
         if any(_action_match(pattern, request["action"]) for pattern in item["actions"]):
@@ -246,21 +271,23 @@ def apply_denies(state):
 
 
 def decide(state):
-    """Apply deny assignments before any role grant."""
+    """Settle the verdict: deny assignments precede every role grant."""
     if state.get("state") != "deny":
         return state
-    grants = [item["role"] for item in state["granted"]]
+    grants = sorted({item["role"] for item in state["granted"]})
     blocks = sorted({item["id"] for item in state["denied"]})
     out = dict(state)
-    if grants:
-        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", grants
-    elif blocks:
+    if blocks:
+        # Deny wins over any number of role grants, independent of order.
         out["decision"], out["reason"], out["decided_by"] = "Deny", "denied", blocks
+    elif grants:
+        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", grants
     else:
+        # Neither grant nor deny: implicit refusal.
         out["decision"], out["reason"], out["decided_by"] = "Deny", "implicit_deny", []
     out["state"] = "decided"
     out["stage"] = "verdict"
-    out["stages"] = list(STAGES[:5])
+    out["stages"] = list(STAGES)
     return out
 
 
@@ -312,8 +339,8 @@ def run_check(definitions, assignments, denies, request):
         "stages": list(STAGES),
         "decision": decided["decision"],
         "decided_by": list(decided["decided_by"]),
-        "granted": sorted(item["role"] for item in decided["granted"]),
-        "denied": sorted(item["id"] for item in decided["denied"]),
+        "granted": sorted({item["role"] for item in decided["granted"]}),
+        "denied": sorted({item["id"] for item in decided["denied"]}),
         "principal": decided["request"]["principal"],
         "action": decided["request"]["action"],
     }
